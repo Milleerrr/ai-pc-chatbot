@@ -10,7 +10,7 @@ Railway deploys from GitHub. GitHub Actions only runs the checks. Both environme
 | `staging` | `main` | A merge to `main` | "Wait for CI": Railway waits for `.github/workflows/ci.yml` on the commit |
 | `production` | `main`, automatic deploys off | Someone runs **Deploy Latest Commit** in Railway | A person decides, after testing on staging |
 
-The checks are migration checks, lint, Knip, typecheck, and the full test suite (`.github/actions/check`). On the merge ruleset for `main`, require the `check` job.
+The checks are migration checks, lint, Knip, typecheck, and the full test suite (the `check` job in `.github/workflows/ci.yml`). On the merge ruleset for `main`, require the `Full checks` status check (the job's display name).
 
 To ship:
 
@@ -47,7 +47,7 @@ Production doesn't need it: it only deploys when someone promotes it, after the 
 
 Railway's docs don't describe a CI gate for PR environments. A PR environment deploys as soon as the branch updates, and `ci.yml` reports on the PR separately.
 
-After `check` finishes on a PR, the `preview link` job in `ci.yml` posts the PR environment's URL (`https://app-ai-pc-chatbot-pr-<number>.up.railway.app`) as a PR comment, with the CI result, and edits that same comment on later pushes. The URL is built from Railway's naming (`<service>-<environment>`), so it breaks if the App service or the PR environment naming changes.
+After `Full checks` passes on a PR, its last step (`Post preview link on the PR`) posts the PR environment's URL (`https://app-ai-pc-chatbot-pr-<number>.up.railway.app`) as a PR comment and edits that same comment on later pushes. A failed run posts nothing. The URL is built from Railway's naming (`<service>-<environment>`), so it breaks if the App service or the PR environment naming changes.
 
 ### Pre-deploy migrations
 

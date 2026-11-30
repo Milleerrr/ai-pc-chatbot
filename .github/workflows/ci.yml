@@ -1,12 +1,9 @@
 name: CI
 
-# Railway deploys `main` to staging and waits for this workflow first
-# ("Wait for CI"). Railway only offers that setting when a workflow runs on
-# `push` to the deploy branch, so this can't be PR-only. Every push to any
-# branch also runs the unit tests; the full `check` runs on PRs and `main`.
 on:
   pull_request:
   push:
+    branches: [main]
   workflow_dispatch:
     inputs:
       upgrade-from:
@@ -14,34 +11,13 @@ on:
         required: false
         default: origin/main
 
-# Only PR runs share a group, so a newer push cancels an older PR run. Runs on
-# `main` get their own group and are never cancelled, not even while queued:
-# Railway ignores a cancelled run when another workflow on the commit passed
-# (e.g. CodeQL), so staging would deploy unchecked.
 concurrency:
   group: ci-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 
 jobs:
-  unit:
-    name: unit
-    if: github.event_name == 'push'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
-        with:
-          version: 12
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm unit:test
-
   check:
-    name: check
-    if: github.event_name != 'push' || github.ref == 'refs/heads/main'
+    name: Full checks
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -61,43 +37,74 @@ jobs:
       DATABASE_SSL: "false"
       DATABASE_URL: postgresql://postgres:postgres@localhost:5432/postgres
       APP_DATABASE_URL: postgresql://app_user:app_user@localhost:5432/postgres
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - uses: ./.github/actions/check
-        with:
-          # A PR upgrades its base branch; a push to `main` upgrades the
-          # commit staging was running before it; a manual run uses its input.
-          upgrade-from: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || github.event_name == 'workflow_dispatch' && inputs.upgrade-from || github.event.before }}
-
-  # Posts the PR environment's public URL on the PR once `check` finishes, and
-  # edits the same comment on later pushes instead of adding new ones. Railway
-  # names the domain `<service>-<environment>.up.railway.app` and the PR
-  # environment `ai-pc-chatbot-pr-<number>`. Fork PRs get a read-only token, so
-  # they're skipped.
-  preview-link:
-    name: preview link
-    needs: check
-    if: ${{ !cancelled() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
-    runs-on: ubuntu-latest
+    # Default permissions are replaced, not merged, so `contents: read` is
+    # restated for checkout.
     permissions:
+      contents: read
       pull-requests: write
     steps:
-      - env:
+      # Full history, for the upgrade check.
+      - name: Check out code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12
+      - name: Install Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Check migrations are consistent
+        run: pnpm exec drizzle-kit check
+      - name: Check migrations match the schema
+        run: |
+          pnpm db:generate
+          drift="$(git status --porcelain --untracked-files=all shared/db/migrations)"
+          if [[ -n "$drift" ]]; then
+            echo "::error::shared/db/schema has changes with no migration. Run pnpm db:generate and commit the result."
+            echo "$drift"
+            exit 1
+          fi
+      # Builds the database from the code the target environment runs now and
+      # migrates it to this commit. A PR upgrades its base branch; a push to
+      # `main` upgrades the commit staging was running before it; a manual run
+      # uses its input (empty skips it).
+      - name: Check migrations upgrade an existing database
+        env:
+          UPGRADE_FROM: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || github.event_name == 'workflow_dispatch' && inputs.upgrade-from || github.event.before }}
+        run: |
+          if [[ -z "$UPGRADE_FROM" ]]; then
+            echo "::notice::No existing database to upgrade from. Skipping."
+            exit 0
+          fi
+          pnpm db:upgrade-check "$UPGRADE_FROM"
+      - name: Lint
+        run: pnpm lint
+      - name: Check for unused code (Knip)
+        run: pnpm knip
+      - name: Typecheck
+        run: pnpm typecheck
+      - name: Run all tests
+        run: pnpm test
+      - name: Post preview link on the PR
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           PR: ${{ github.event.pull_request.number }}
           SHA: ${{ github.event.pull_request.head.sha }}
-          RESULT: ${{ needs.check.result }}
         run: |
           url="https://app-ai-pc-chatbot-pr-${PR}.up.railway.app"
           marker="<!-- preview-link -->"
-          if [ "$RESULT" = success ]; then status="✅ CI passed"; else status="❌ CI ${RESULT}"; fi
           body="${marker}
           🚅 **Preview:** ${url}
 
-          ${status} on ${SHA::7}. Railway deploys the PR environment separately, so it can lag a minute or two behind this comment."
+          ✅ CI passed on ${SHA::7}. Railway deploys the PR environment separately, so it can lag a minute or two behind this comment."
 
           id=$(gh api "repos/$REPO/issues/$PR/comments" --paginate \
             --jq ".[] | select(.body | startswith(\"$marker\")) | .id" | head -n1)
